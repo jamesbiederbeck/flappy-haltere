@@ -14,9 +14,12 @@ flappy/server.py's base64 JPEG frame.
 
 Frozen weights throughout -- still a simulation, not a learning run. Only
 GET is exposed: /params (a bounded, in-memory numeric knob) and /reset
-(forces a fresh episode -- position/velocity reset -- on the next tick,
-without waiting for a crash) are the only mutating endpoints, and neither
-touches a filesystem, shell, credential, or the model itself.
+(forces a fresh episode -- position/velocity reset, AND a full connectome
+reset back to Brain.__init__'s starting state, on the next tick, without
+waiting for a crash) are the only mutating endpoints, and neither touches a
+filesystem, shell, credential, or the model itself. A crash-triggered new
+episode does not reset the brain -- only /reset does; see the comment where
+it's handled in run_loop for why that split is deliberate.
 """
 import argparse
 import json
@@ -67,10 +70,28 @@ def run_loop(args):
         print(json.dumps({'status': 'running', 'run_id': run_id, 'port': args.port}), flush=True)
         while not stop.is_set():
             obs = game.observation()
-            if obs['finished'] or reset_requested.is_set():
+            if reset_requested.is_set():
+                # The manual reset, distinct from a crash-triggered new
+                # episode below: this also clears the connectome back to
+                # Brain.__init__'s starting state (Brain.reset(), added
+                # because neither NativeBrain nor GPUBrain exposed one
+                # before). Without this, membrane potentials, the spike
+                # queue and photoreceptor adaptation all carried across
+                # every reset and every m/n value tried in the live tuner --
+                # exactly the "reusing one brain across conditions carries
+                # state" failure this project's own methodology already
+                # names elsewhere. A crash-triggered episode does NOT reset
+                # the brain: that's deliberate, matching every other
+                # frozen-weight run script here treating the brain as
+                # continuously running across episodes.
+                brain.reset()
                 best_survival = max(best_survival, obs['tick'])
                 game.new_episode()
                 reset_requested.clear()
+                obs = game.observation()
+            elif obs['finished']:
+                best_survival = max(best_survival, obs['tick'])
+                game.new_episode()
                 obs = game.observation()
             frame = game.pixels()
             light = retina.sample(frame, brain.uv)
@@ -141,7 +162,7 @@ button:active{background:#555}
 <label>n (exponent) = <span class="val" id="nval"></span>
   <input type="range" id="n" min="0.1" max="4" step="0.05" value="2">
 </label>
-<button id="resetBtn">Reset position / velocity</button>
+<button id="resetBtn">Reset bird + connectome</button>
 <hr style="border-color:#333;margin-top:18px">
 <div class="stat" id="status">connecting...</div>
 <div class="stat">tick: <span id="tick"></span> &nbsp; episode: <span id="episode"></span></div>
@@ -228,8 +249,9 @@ class Handler(BaseHTTPRequestHandler):
                 params[key] = value
             self._send(200, json.dumps(params).encode(), 'application/json')
         elif parsed.path == '/reset':
-            # Requests a fresh episode (position/velocity reset) on the next
-            # tick without waiting for a crash; does not touch m/n.
+            # Requests a fresh episode (position/velocity reset) AND a full
+            # connectome reset on the next tick without waiting for a crash;
+            # does not touch m/n.
             reset_requested.set()
             self._send(200, b'{"ok":true}', 'application/json')
         else:
